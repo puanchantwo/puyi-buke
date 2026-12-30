@@ -143,6 +143,9 @@ CREATE TABLE IF NOT EXISTS settings (
   makeup_deadline_days   INTEGER     NOT NULL DEFAULT 40,    -- 補課期限＝缺課日＋此天數
   makeup_blackout_dates  JSONB,                              -- 黑名單日期，例：[{"date":"2026-08-01","reason":"精舍法會","start":"13:00","end":"17:00"}]（無 start/end＝整天不開放）
   video_machine_count    INTEGER     NOT NULL DEFAULT 5,
+  role_label_class_leader TEXT       NOT NULL DEFAULT '班長' CHECK (char_length(btrim(role_label_class_leader)) BETWEEN 1 AND 10),  -- 2026-12-22 各精舍對班長的稱呼（只影響畫面）
+  role_label_group_leader TEXT       NOT NULL DEFAULT '學長' CHECK (char_length(btrim(role_label_group_leader)) BETWEEN 1 AND 10),  -- 2026-12-22 各精舍對學長的稱呼（只影響畫面）
+  ctis_mirror            BOOLEAN     NOT NULL DEFAULT false,  -- 2026-12-29 以 CTIS 為準（不用櫃台登記、每天重抓的精舍才開）
   extra_json             JSONB,
   created_at             TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at             TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -1636,6 +1639,21 @@ AS $$
   LIMIT 1;
 $$;
 
+-- ── get_role_labels（2026-12-22 新增：各精舍對「班長」「學長」的稱呼，anon 可呼叫）──
+-- 只回傳顯示用的字；系統內部身分代號一律維持 '班長'／'學長'。前端 ui/role_labels.js 讀這支換字。
+CREATE OR REPLACE FUNCTION get_role_labels()
+RETURNS jsonb
+LANGUAGE sql
+SECURITY DEFINER
+STABLE
+SET search_path = public
+AS $$
+  SELECT jsonb_build_object(
+    'class_leader', COALESCE(NULLIF(btrim((SELECT role_label_class_leader FROM settings WHERE class_ref IS NULL LIMIT 1)), ''), '班長'),
+    'group_leader', COALESCE(NULLIF(btrim((SELECT role_label_group_leader FROM settings WHERE class_ref IS NULL LIMIT 1)), ''), '學長')
+  );
+$$;
+
 DROP FUNCTION IF EXISTS admin_student_stats(bigint);
 
 CREATE OR REPLACE FUNCTION admin_student_stats(p_class_ref bigint DEFAULT NULL)
@@ -2575,6 +2593,78 @@ BEGIN
 END;
 $$;
 
+-- ── kiosk_edit_training_makeup（2026-12-21 新增：櫃台編輯培訓補課）────────
+-- 只改預約日期、時間、耳機、備註；不能換堂次（要換請取消後重新登記）。
+-- 已完成不能改；正在到場中（按了出席還沒結案）也先不能改，避免改到一半。
+CREATE OR REPLACE FUNCTION kiosk_edit_training_makeup(
+  p_staff_id           bigint,
+  p_training_makeup_id bigint,
+  p_planned_date       date DEFAULT NULL,
+  p_planned_slot       text DEFAULT NULL,
+  p_earphone           bool DEFAULT NULL,
+  p_note               text DEFAULT NULL
+)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = public
+AS $$
+DECLARE v_status text;
+BEGIN
+  PERFORM _kiosk_verify_staff(p_staff_id);
+
+  SELECT status INTO v_status FROM training_makeups WHERE id = p_training_makeup_id;
+  IF v_status IS NULL THEN
+    RAISE EXCEPTION '查無此培訓補課登記';
+  END IF;
+  IF v_status <> '待補課' THEN
+    RAISE EXCEPTION '此筆培訓補課已完成，無法編輯';
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM training_makeup_attendances
+     WHERE training_makeup_ref = p_training_makeup_id AND departed_at IS NULL
+  ) THEN
+    RAISE EXCEPTION '學員目前到場中，請先按「此堂課尚未補完」或「補課完成」再編輯';
+  END IF;
+
+  PERFORM _validate_training_timing(p_planned_date, p_planned_slot);
+
+  UPDATE training_makeups SET
+    planned_date = p_planned_date,
+    planned_slot = p_planned_slot,
+    earphone     = p_earphone,
+    note         = NULLIF(btrim(COALESCE(p_note, '')), '')
+  WHERE id = p_training_makeup_id;
+
+  RETURN '{"ok":true}'::jsonb;
+END;
+$$;
+
+-- ── kiosk_cancel_training_makeup（2026-12-21 新增：櫃台取消培訓補課登記）───
+-- 比照 kiosk_cancel_makeup：只有「待補課」且從沒到場過的才能取消，其餘請洽後台。
+CREATE OR REPLACE FUNCTION kiosk_cancel_training_makeup(p_staff_id bigint, p_training_makeup_id bigint)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = public
+AS $$
+DECLARE v_status text;
+BEGIN
+  PERFORM _kiosk_verify_staff(p_staff_id);
+
+  SELECT status INTO v_status FROM training_makeups WHERE id = p_training_makeup_id;
+  IF v_status IS NULL THEN
+    RAISE EXCEPTION '查無此培訓補課登記';
+  END IF;
+  IF v_status <> '待補課' THEN
+    RAISE EXCEPTION '此筆培訓補課已完成，不能取消';
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM training_makeup_attendances WHERE training_makeup_ref = p_training_makeup_id
+  ) THEN
+    RAISE EXCEPTION '已有到場紀錄，請洽後台處理';
+  END IF;
+
+  DELETE FROM training_makeups WHERE id = p_training_makeup_id;
+
+  RETURN '{"ok":true}'::jsonb;
+END;
+$$;
+
 -- ── 7.9 刷卡資料寫入管道 ───────────────────────────────────
 -- ⚠️ 判定信心不高：ingest_kiosk_attendance 有兩條獨立修改分支，這裡採用「較新/較完整」
 -- 那支但補回可能被覆蓋掉的舊修正──
@@ -2610,6 +2700,7 @@ DECLARE
   v_inserted    boolean := false;  -- 這位學員是不是這次才新增（中途加入）
   r             jsonb;
   PROTECTED     text[] := ARRAY['V','L','ML','M','D','N'];
+  v_mirror      boolean := _ctis_mirror_on();  -- 2026-12-29「以 CTIS 為準」：開啟時不套用保護規則
 BEGIN
   INSERT INTO classes (unit_id, class_id, class_name, level, day_night,
                        day_of_week, start_time, end_time, period_num)
@@ -2648,6 +2739,17 @@ BEGIN
       'synced', 0, 'skipped', true,
       'reason', '這天沒有任何學員資料、也沒有明確取消標記，且原本沒有堂次記錄，跳過新增，避免誤建空堂'
     );
+  END IF;
+
+  -- 安全閥（以 CTIS 為準時）：官方整班都沒有任何標記，而這是過去的日子、或我方這堂已有非缺席資料，
+  -- 多半是官方暫時異常，整堂跳過不寫，避免把整班洗成缺課。
+  IF v_mirror
+     AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(COALESCE(p_records, '[]'::jsonb)) x
+                      WHERE NULLIF(x->>'mark', '') IS NOT NULL)
+     AND (p_date < (now() AT TIME ZONE 'Asia/Taipei')::date
+          OR EXISTS (SELECT 1 FROM attendance a WHERE a.session_ref = v_session_ref AND a.mark IS DISTINCT FROM 'O')) THEN
+    RETURN jsonb_build_object('ok', true, 'class_ref', v_class_ref, 'session_ref', v_session_ref,
+      'synced', 0, 'skipped', true, 'reason', '官方整班都沒有標記，跳過不寫');
   END IF;
 
   INSERT INTO sessions (class_ref, date, is_held, week_num)
@@ -2708,10 +2810,10 @@ BEGIN
     FROM attendance
     WHERE member_ref = v_member_ref AND session_ref = v_session_ref;
 
-    IF v_cur_source = 'manual' AND v_cur_mark = ANY(PROTECTED) THEN
+    IF NOT v_mirror AND v_cur_source = 'manual' AND v_cur_mark = ANY(PROTECTED) THEN
       CONTINUE;
     END IF;
-    IF v_cur_mark = ANY(PROTECTED) AND (r->>'mark') IS NULL THEN
+    IF NOT v_mirror AND v_cur_mark = ANY(PROTECTED) AND (r->>'mark') IS NULL THEN
       CONTINUE;
     END IF;
 
@@ -3463,9 +3565,13 @@ BEGIN
   END IF;
 
   -- 取第一筆（主班）供頂層顯示用
+  -- 2026-12-15：同一人有舊班（已結業）＋新班時，原本固定取最早建立的那筆，會挑到已結業的
+  -- 舊班（例：某學員櫃台顯示已結業的高級班、實際在研經班），調班／培訓也會記到舊班。
+  -- 改成優先取「進行中」班，其次「準備中」，都沒有才退回已結業班（仍可補舊班缺課）。
   SELECT m.id, m.name, m.class_ref INTO v_primary
-    FROM members m WHERE m.member_id = v_member_id AND m.status = '在學'
-   ORDER BY m.id LIMIT 1;
+    FROM members m JOIN classes c ON c.id = m.class_ref
+   WHERE m.member_id = v_member_id AND m.status = '在學'
+   ORDER BY CASE c.status WHEN '進行中' THEN 0 WHEN '準備中' THEN 1 ELSE 2 END, m.id LIMIT 1;
 
   IF NOT FOUND THEN
     RETURN '{"found":false,"reason":"查無在學學員"}'::jsonb;
@@ -3542,7 +3648,7 @@ BEGIN
             ), '[]'::jsonb)
             FROM classes c2 WHERE c2.level = c.level AND c2.status = '進行中' AND c2.id <> m.class_ref
           )
-        ) ORDER BY m.id
+        ) ORDER BY CASE c.status WHEN '進行中' THEN 0 WHEN '準備中' THEN 1 ELSE 2 END, m.id   -- 2026-12-15：進行中的班排前面
       ), '[]'::jsonb)
       FROM members m JOIN classes c ON c.id = m.class_ref
       WHERE m.member_id = v_member_id AND m.status = '在學'
@@ -4137,9 +4243,11 @@ BEGIN
         ) ORDER BY m.member_id
       ), '[]'::jsonb)
       FROM (
+        -- 2026-12-15：代表班別優先取進行中的班（同 kiosk_lookup_member 主班規則）
         SELECT DISTINCT ON (m2.member_id) m2.id, m2.member_id, m2.name, m2.class_ref
-        FROM members m2 WHERE m2.member_id = ANY(v_ids) AND m2.status = '在學'
-        ORDER BY m2.member_id, m2.id
+        FROM members m2 JOIN classes c2 ON c2.id = m2.class_ref
+        WHERE m2.member_id = ANY(v_ids) AND m2.status = '在學'
+        ORDER BY m2.member_id, CASE c2.status WHEN '進行中' THEN 0 WHEN '準備中' THEN 1 ELSE 2 END, m2.id
       ) m
     )
   );
@@ -4171,11 +4279,12 @@ BEGIN
       SELECT x.member_id, x.name, x.class_name
       FROM (
         -- 同一人多班在學只取一筆代表班別（跟重構42 撞名清單同樣做法）
+        -- 2026-12-15：代表班別優先取進行中的班（同 kiosk_lookup_member 主班規則）
         SELECT DISTINCT ON (m.member_id)
-               m.member_id, m.name, (SELECT class_name FROM classes WHERE id = m.class_ref) AS class_name
-        FROM members m
+               m.member_id, m.name, c.class_name
+        FROM members m JOIN classes c ON c.id = m.class_ref
         WHERE m.name ILIKE '%' || v_query || '%' AND m.status = '在學'
-        ORDER BY m.member_id, m.id
+        ORDER BY m.member_id, CASE c.status WHEN '進行中' THEN 0 WHEN '準備中' THEN 1 ELSE 2 END, m.id
       ) x
       ORDER BY x.name
       LIMIT v_limit
@@ -4251,6 +4360,8 @@ BEGIN
           'session_date',       ts.session_date,
           'planned_date',       tm.planned_date,
           'planned_slot',       tm.planned_slot,
+          'earphone',           tm.earphone,
+          'note',               tm.note,
           'type',                '培訓補課'
         ) ORDER BY tm.planned_date, tm.planned_slot, m.name
       ), '[]'::jsonb)
@@ -4602,12 +4713,15 @@ GRANT  EXECUTE ON FUNCTION get_group_view(bigint)             TO anon;
 GRANT  EXECUTE ON FUNCTION get_class_view(bigint)             TO anon;
 GRANT  EXECUTE ON FUNCTION get_today_rollcall(bigint)         TO anon;
 GRANT  EXECUTE ON FUNCTION list_audit_classes()               TO anon, authenticated;
-GRANT  EXECUTE ON FUNCTION get_class_audit_snapshot(bigint)   TO anon;
-GRANT  EXECUTE ON FUNCTION auto_bind_class_id(bigint, text)   TO anon;
+-- 2026-12-15：後台「立即同步」「稽核比對」按鈕以管理員登入身分呼叫，補開 authenticated
+GRANT  EXECUTE ON FUNCTION get_class_audit_snapshot(bigint)   TO anon, authenticated;
+GRANT  EXECUTE ON FUNCTION auto_bind_class_id(bigint, text)   TO anon, authenticated;
 
 -- 8.3 補課規則
 REVOKE EXECUTE ON FUNCTION get_makeup_rules() FROM PUBLIC;
 GRANT  EXECUTE ON FUNCTION get_makeup_rules() TO anon, authenticated;
+REVOKE EXECUTE ON FUNCTION get_role_labels() FROM PUBLIC;
+GRANT  EXECUTE ON FUNCTION get_role_labels() TO anon, authenticated;
 
 -- 8.4a 補課登記／取消（學員本人／學長班長代登記）
 REVOKE EXECUTE ON FUNCTION _verify_leader_scope(bigint, bigint)                                    FROM PUBLIC;
@@ -4746,10 +4860,14 @@ GRANT  EXECUTE ON FUNCTION get_my_training_makeups(bigint)                      
 GRANT  EXECUTE ON FUNCTION register_training_makeup(bigint, bigint, text, date, text, bool)                TO anon;
 GRANT  EXECUTE ON FUNCTION cancel_training_makeup(bigint, bigint)                                          TO anon;
 GRANT  EXECUTE ON FUNCTION kiosk_register_training_makeup(bigint, bigint, bigint, text, date, text, bool)  TO anon;
+REVOKE EXECUTE ON FUNCTION kiosk_edit_training_makeup(bigint, bigint, date, text, bool, text)  FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION kiosk_cancel_training_makeup(bigint, bigint)                         FROM PUBLIC;
+GRANT  EXECUTE ON FUNCTION kiosk_edit_training_makeup(bigint, bigint, date, text, bool, text)  TO anon;
+GRANT  EXECUTE ON FUNCTION kiosk_cancel_training_makeup(bigint, bigint)                         TO anon;
 
 -- 8.9 刷卡資料寫入管道
 REVOKE EXECUTE ON FUNCTION ingest_kiosk_attendance(text, date, jsonb, jsonb) FROM PUBLIC;
-GRANT  EXECUTE ON FUNCTION ingest_kiosk_attendance(text, date, jsonb, jsonb) TO anon;
+GRANT  EXECUTE ON FUNCTION ingest_kiosk_attendance(text, date, jsonb, jsonb) TO anon, authenticated;  -- authenticated：2026-12-15 後台立即同步
 
 -- 8.10 zenclass 自動排程同步：內部/手動測試用，不對 anon、authenticated 開放
 REVOKE EXECUTE ON FUNCTION cron_sync_kiosk_attendance() FROM PUBLIC;
@@ -4767,3 +4885,157 @@ REVOKE EXECUTE ON FUNCTION cron_sync_kiosk_attendance() FROM PUBLIC;
 -- JOIN pg_namespace n ON n.oid = p.pronamespace
 -- WHERE n.nspname = 'public';
 -- ============================================================
+
+-- ============================================================
+-- 資料庫版本號（2026-12-15，同 db/貼上用/9_資料庫版本號.sql）
+-- 新安裝直接等於目前最新號碼；之後的修正檔最後都會呼叫 set_db_version(N)
+-- ============================================================
+
+CREATE TABLE IF NOT EXISTS app_db_version (
+  id         int PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+  version    int NOT NULL DEFAULT 0,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+INSERT INTO app_db_version (id, version) VALUES (1, 0) ON CONFLICT (id) DO NOTHING;
+ALTER TABLE app_db_version ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON app_db_version FROM anon, authenticated;
+
+CREATE OR REPLACE FUNCTION get_db_version()
+RETURNS int
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT version FROM app_db_version WHERE id = 1;
+$$;
+
+CREATE OR REPLACE FUNCTION set_db_version(p_version int)
+RETURNS int
+LANGUAGE sql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  UPDATE app_db_version
+     SET version = GREATEST(version, p_version), updated_at = now()
+   WHERE id = 1
+  RETURNING version;
+$$;
+
+REVOKE ALL ON FUNCTION get_db_version()     FROM PUBLIC, anon;
+REVOKE ALL ON FUNCTION set_db_version(int)  FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION get_db_version() TO authenticated;
+
+-- ============================================================
+-- 「以 CTIS 為準」開關與重抓清單（主檔 db/rpc_ctis_mode.sql）
+-- ============================================================
+ALTER TABLE settings ADD COLUMN IF NOT EXISTS ctis_mirror BOOLEAN NOT NULL DEFAULT false;
+
+-- 內部用：開關是否打開
+CREATE OR REPLACE FUNCTION _ctis_mirror_on()
+RETURNS boolean
+LANGUAGE sql
+SECURITY DEFINER
+STABLE
+SET search_path = public
+AS $$
+  SELECT COALESCE((SELECT ctis_mirror FROM settings WHERE class_ref IS NULL LIMIT 1), false);
+$$;
+REVOKE EXECUTE ON FUNCTION _ctis_mirror_on() FROM PUBLIC, anon, authenticated;
+
+-- 各頁讀開關，決定要不要隱藏登記按鈕（ui/ctis_mode.js）
+CREATE OR REPLACE FUNCTION get_ctis_mode()
+RETURNS jsonb
+LANGUAGE sql
+SECURITY DEFINER
+STABLE
+SET search_path = public
+AS $$
+  SELECT jsonb_build_object('mirror', _ctis_mirror_on());
+$$;
+REVOKE EXECUTE ON FUNCTION get_ctis_mode() FROM PUBLIC;
+GRANT  EXECUTE ON FUNCTION get_ctis_mode() TO anon, authenticated;
+
+-- 要重抓哪些日期（不含今天，今天由原本的同步負責）：
+--   開啟：最近 60 天每一堂都重抓（CTIS 事後補登補課、調班，改的是原本那一堂）。
+--   關閉：最近 14 天裡「漏掉的日子」＝還沒有資料，或只有同步寫的 O（例如同步到一半電腦就關了）；
+--         只要那堂已有任何出席、補課或人工標記，就不列入、不去動它。
+-- 沒有堂次、但星期符合的日子也列入（電腦整天沒開、堂次還沒建）；官方若沒有任何標記，抓的那一端會略過。
+CREATE OR REPLACE FUNCTION get_sync_plan()
+RETURNS jsonb
+LANGUAGE sql
+SECURITY DEFINER
+STABLE
+SET search_path = public
+AS $$
+  WITH cfg AS (
+    SELECT _ctis_mirror_on() AS mirror,
+           CASE WHEN _ctis_mirror_on() THEN 60 ELSE 14 END AS days,
+           (now() AT TIME ZONE 'Asia/Taipei')::date AS today
+  ),
+  cls AS (
+    SELECT c.*, (SELECT min(s.date) FROM sessions s WHERE s.class_ref = c.id) AS first_date
+      FROM classes c
+     WHERE c.status = '進行中' AND c.class_id NOT LIKE 'MANUAL-%'
+  ),
+  cand AS (
+    SELECT s.class_ref, s.date, s.id AS session_ref
+      FROM sessions s JOIN cls ON cls.id = s.class_ref CROSS JOIN cfg
+     WHERE s.date BETWEEN cfg.today - cfg.days AND cfg.today - 1
+    UNION ALL
+    SELECT cls.id, d::date, NULL
+      FROM cls CROSS JOIN cfg
+     CROSS JOIN LATERAL generate_series(greatest(cfg.today - cfg.days, cls.first_date), cfg.today - 1, interval '1 day') d
+     WHERE cls.first_date IS NOT NULL
+       AND cls.day_of_week = (ARRAY['日','一','二','三','四','五','六'])[extract(dow FROM d)::int + 1]
+       AND NOT EXISTS (SELECT 1 FROM sessions s2 WHERE s2.class_ref = cls.id AND s2.date = d::date)
+  ),
+  picked AS (
+    SELECT cand.class_ref, jsonb_agg(to_char(cand.date, 'YYYY-MM-DD') ORDER BY cand.date) AS dates
+      FROM cand CROSS JOIN cfg
+     WHERE cfg.mirror
+        OR NOT EXISTS (SELECT 1 FROM attendance a
+                        WHERE a.session_ref = cand.session_ref
+                          AND (a.mark IS DISTINCT FROM 'O' OR a.source = 'manual'))
+     GROUP BY cand.class_ref
+  )
+  SELECT jsonb_build_object(
+    'mirror', cfg.mirror,
+    'days',   cfg.days,
+    'items',  COALESCE((
+      SELECT jsonb_agg(jsonb_build_object(
+               'class_ref', cls.id, 'class_name', cls.class_name, 'class_id', cls.class_id,
+               'level', cls.level, 'day_night', cls.day_night, 'day_of_week', cls.day_of_week,
+               'start_time', cls.start_time, 'end_time', cls.end_time, 'dates', picked.dates
+             ) ORDER BY cls.class_name)
+        FROM picked JOIN cls ON cls.id = picked.class_ref), '[]'::jsonb)
+  ) FROM cfg;
+$$;
+REVOKE EXECUTE ON FUNCTION get_sync_plan() FROM PUBLIC;
+GRANT  EXECUTE ON FUNCTION get_sync_plan() TO anon, authenticated;
+
+-- 開啟時不接受新的禪修班補課／調班登記（學員、學長、櫃台、後台都經過這兩張表）。
+-- 精舍培訓課程補課存在 training_makeups，CTIS 沒有這些資料，不受影響。
+CREATE OR REPLACE FUNCTION _block_when_ctis_mirror()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+BEGIN
+  IF _ctis_mirror_on() THEN
+    RAISE EXCEPTION '本精舍以 CTIS 為準，補課與調班請直接登記在 CTIS，隔天會顯示在這裡';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+REVOKE EXECUTE ON FUNCTION _block_when_ctis_mirror() FROM PUBLIC, anon, authenticated;
+
+DROP TRIGGER IF EXISTS trg_makeups_ctis_mirror ON makeups;
+CREATE TRIGGER trg_makeups_ctis_mirror BEFORE INSERT ON makeups
+  FOR EACH ROW EXECUTE FUNCTION _block_when_ctis_mirror();
+DROP TRIGGER IF EXISTS trg_transfers_ctis_mirror ON transfers;
+CREATE TRIGGER trg_transfers_ctis_mirror BEFORE INSERT ON transfers
+  FOR EACH ROW EXECUTE FUNCTION _block_when_ctis_mirror();
+
+SELECT set_db_version(12) AS 目前資料庫版本號;

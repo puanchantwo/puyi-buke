@@ -9,6 +9,8 @@ const path = require('path');
 const http = require('http');
 const https = require('https');
 const { URL } = require('url');
+const vm   = require('vm');
+const crypto = require('crypto');
 
 // ── 設定 ─────────────────────────────────────────────
 const CFG = JSON.parse(fs.readFileSync(path.join(__dirname, 'config.json'), 'utf8'));
@@ -16,6 +18,7 @@ const SUPABASE_URL      = CFG.SUPABASE_URL;
 const SUPABASE_ANON_KEY = CFG.SUPABASE_ANON_KEY;
 const UNIT_ID           = CFG.UNIT_ID;
 const API_BASE          = CFG.API_BASE;
+const GITHUB_REPO       = CFG.GITHUB_REPO || '';   // 選填，例 "puyinct/puyinct-buke"；有填才自動更新本程式
 const UA = 'Mozilla/5.0 (Windows NT 6.1) puyi-node-syncer';
 
 // ── 台北時間（UTC+8 固定、無日光節約，純算術避開舊 Node 的 ICU/locale 問題）──
@@ -64,7 +67,7 @@ async function supabaseRpc(fn, params) {
   const body = Buffer.from(JSON.stringify(params || {}), 'utf8');
   const res = await httpRequest(SUPABASE_URL + '/rest/v1/rpc/' + fn, 'POST', {
     'apikey': SUPABASE_ANON_KEY,
-    'Authorization': 'Bearer ' + SUPABASE_ANON_KEY,
+    // 2026-12-07：新式金鑰（sb_publishable_／sb_secret_）不是 JWT，不可放 Authorization 標頭，只送 apikey
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': body.length,
   }, body, 30000);
@@ -83,7 +86,7 @@ async function writeCronLog(row) {
     const body = Buffer.from(JSON.stringify(row), 'utf8');
     await httpRequest(SUPABASE_URL + '/rest/v1/cron_sync_log', 'POST', {
       'apikey': SUPABASE_ANON_KEY,
-      'Authorization': 'Bearer ' + SUPABASE_ANON_KEY,
+      // 2026-12-07：新式金鑰（sb_publishable_／sb_secret_）不是 JWT，不可放 Authorization 標頭，只送 apikey
       'Content-Type': 'application/json; charset=utf-8',
       'Content-Length': body.length,
     }, body, 15000);
@@ -123,7 +126,7 @@ async function main() {
 
   let classes;
   try { classes = await supabaseRpc('list_audit_classes', {}); }
-  catch (e) { log('X 取班別清單失敗：' + e.message); process.exit(1); }
+  catch (e) { log('X 取班別清單失敗：' + e.message); process.exitCode = 1; return; }
   classes = Array.isArray(classes) ? classes : [];
   if (!classes.length) { log('(略) 目前沒有已建檔的班別，結束。'); return; }
 
@@ -139,6 +142,7 @@ async function main() {
       const url = API_BASE + '/meditation/api/kiosk/class_attend_records'
         + '?classDate=' + encodeURIComponent(tp.dateStr)
         + '&classId=' + encodeURIComponent(cls.class_id)
+        + '&unitId=' + encodeURIComponent(UNIT_ID)   // 必帶：官方沒帶時預設當普宜，其他精舍會查到 0 筆
         + '&includes=' + encodeURIComponent(INCLUDES);
       const attend = await zenclassGet(url);
       if (attend.errCode !== 200) throw new Error('取報到名單失敗（errCode ' + attend.errCode + '）');
@@ -157,5 +161,135 @@ async function main() {
   log('===== 同步結束 =====');
 }
 
-module.exports = { taipeiParts, buildPClass, buildPRecords, supabaseRpc, zenclassGet, DOW_CHARS, INCLUDES };
-if (require.main === module) main();
+// ── 補抓過去的日子（2026-12-29）：每天第一次執行時做一次 ──
+//   要抓哪些日子由資料庫 get_sync_plan() 決定：
+//     一般精舍＝最近 14 天漏掉的（電腦沒開、同步到一半）；「以 CTIS 為準」的精舍＝最近 60 天全部重抓。
+//   ‧ 官方整班都沒有標記的日子（放香、沒上課）略過不寫。
+//   ‧ 連續 3 次失敗就停；當天最多試 3 輪，下一個時段再試，全部成功就不再重跑。
+//   ‧ 資料庫還沒執行第 12 號修正時直接略過，不影響原本的當天同步。
+const REFETCH_STATE = path.join(__dirname, 'refetch_state.json');
+const fileState = {
+  read()  { try { return JSON.parse(fs.readFileSync(REFETCH_STATE, 'utf8')); } catch (e) { return {}; } },
+  write(s) { try { fs.writeFileSync(REFETCH_STATE, JSON.stringify(s), 'utf8'); } catch (e) { /* 寫不進去頂多多跑一次 */ } },
+};
+
+function attendUrl(dateStr, classId) {
+  return API_BASE + '/meditation/api/kiosk/class_attend_records'
+    + '?classDate=' + encodeURIComponent(dateStr) + '&classId=' + encodeURIComponent(classId)
+    + '&unitId=' + encodeURIComponent(UNIT_ID) + '&includes=' + encodeURIComponent(INCLUDES);
+}
+
+async function refetchPast(opts) {
+  const o = opts || {};
+  const rpc = o.rpc || supabaseRpc, get = o.get || zenclassGet, say = o.log || log;
+  const state = o.state || fileState, today = o.today || taipeiParts().dateStr;
+  const pause = o.pauseMs != null ? o.pauseMs : 200;
+  const st = state.read() || {};
+  const tries = st.date === today ? (st.tries || 0) : 0;
+  if (st.date === today && (st.done || tries >= 3)) return 'done';
+
+  let plan;
+  try { plan = await rpc('get_sync_plan', {}); }
+  catch (e) {
+    if (/HTTP 404|PGRST202/.test(e.message)) return 'no-plan';
+    say('（補抓略過：取清單失敗 ' + e.message + '）'); return 'failed';
+  }
+  const jobs = [];
+  ((plan && plan.items) || []).forEach(c => (c.dates || []).forEach(d => jobs.push({ cls: c, d: d })));
+  if (!jobs.length) { state.write({ date: today, done: true }); return 'done'; }
+
+  say((plan.mirror ? '以 CTIS 為準：重抓最近 ' + plan.days + ' 天' : '補抓漏掉的日子') + '，共 ' + jobs.length + ' 堂');
+  let ok = 0, blank = 0, failed = 0, streak = 0;
+  for (const job of jobs) {
+    try {
+      const attend = await get(attendUrl(job.d, job.cls.class_id));
+      if (attend.errCode !== 200) throw new Error('取報到名單失敗（errCode ' + attend.errCode + '）');
+      const records = buildPRecords(attend.items);
+      if (!records.some(r => r.mark)) { blank++; streak = 0; }
+      else {
+        const r = await rpc('ingest_kiosk_attendance', {
+          p_unit_id: UNIT_ID, p_date: job.d, p_class: buildPClass(job.cls), p_records: records,
+        });
+        if (r && r.skipped) blank++; else ok++;
+        streak = 0;
+        if (!plan.mirror) say('OK 補抓 ' + job.cls.class_name + ' ' + job.d);
+      }
+    } catch (e) {
+      failed++; streak++;
+      say('X 補抓 ' + job.cls.class_name + ' ' + job.d + ' 失敗 - ' + e.message);
+      if (streak >= 3) { say('（連續失敗，先停止，下一個時段再試）'); break; }
+    }
+    if (pause) await new Promise(r => setTimeout(r, pause));
+  }
+  say('補抓結束：更新 ' + ok + ' 堂、官方沒有出席資料 ' + blank + ' 堂、失敗 ' + failed + ' 堂');
+  state.write({ date: today, done: failed === 0, tries: tries + 1 });
+  return failed ? 'failed' : 'ok';
+}
+
+// ── 自動更新（2026-12-15）：同步做完後，到「本精舍自己的 GitHub」抓最新 sync.js ──
+//   ‧ config.json 沒有 GITHUB_REPO → 完全不檢查（普宜預設不加，維持現狀）。
+//   ‧ 新版必須：下載成功、結尾有完整標記、語法正確（只編譯不執行）、含同步必要片段；
+//     任何一項不符 → 保留舊版，只記一行 log。內容相同 → 不動、不記。
+//   ‧ 通過 → 舊檔備份 sync.js.bak，換新；下一個排程時段才會用新版。
+//   ‧ 只下載 sync.js，config.json／node.exe 一律不動。
+const UPDATE_END_MARK = '// @@PUYI-NODE-SYNCER-END@@';
+const UPDATE_REQUIRED = ['list_audit_classes', 'ingest_kiosk_attendance', 'class_attend_records', 'unitId', UPDATE_END_MARK];
+const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+
+/** 純函式：判斷下載到的新版可不可以換上。回傳 { ok, reason } */
+function checkNewSource(newText, curText) {
+  if (typeof newText !== 'string' || newText.length < 2000) return { ok: false, reason: '下載內容太短或空白' };
+  if (newText.trimEnd().slice(-UPDATE_END_MARK.length) !== UPDATE_END_MARK) return { ok: false, reason: '檔案不完整（缺結尾標記）' };
+  const miss = UPDATE_REQUIRED.filter(k => newText.indexOf(k) === -1);
+  if (miss.length) return { ok: false, reason: '內容不像同步程式（缺 ' + miss.join('、') + '）' };
+  try { new vm.Script(newText, { filename: 'sync.js(new)' }); }
+  catch (e) { return { ok: false, reason: '語法錯誤：' + e.message }; }
+  if (curText != null && newText.replace(/\r\n/g, '\n') === String(curText).replace(/\r\n/g, '\n')) return { ok: false, same: true, reason: '已是最新版' };
+  return { ok: true, reason: '' };
+}
+
+function updateUrl(repo) {
+  return 'https://raw.githubusercontent.com/' + repo + '/main/grabber/node_syncer/sync.js';
+}
+
+async function selfUpdate(opts) {
+  const o = opts || {};
+  const repo = o.repo != null ? o.repo : GITHUB_REPO;
+  const file = o.file || __filename;
+  const get  = o.get || (url => httpRequest(url, 'GET', { 'User-Agent': UA, 'Cache-Control': 'no-cache' }, null, 15000));
+  const say  = o.log || log;
+  if (!repo) return 'skip';
+  if (!REPO_RE.test(repo)) { say('（檢查更新略過：config.json 的 GITHUB_REPO 格式不對，應為「帳號/程式庫」）'); return 'bad-config'; }
+  try {
+    const res = await get(updateUrl(repo));
+    if (res.status !== 200) throw new Error('GitHub HTTP ' + res.status);
+    const cur = fs.readFileSync(file, 'utf8');
+    const chk = checkNewSource(res.text, cur);
+    if (chk.same) return 'same';
+    if (!chk.ok) throw new Error(chk.reason);
+    const tmp = file + '.new';
+    fs.writeFileSync(tmp, res.text, 'utf8');
+    if (fs.readFileSync(tmp, 'utf8') !== res.text) throw new Error('暫存檔寫入不完整');
+    fs.copyFileSync(file, file + '.bak');
+    fs.renameSync(tmp, file);
+    const ver = crypto.createHash('sha1').update(res.text).digest('hex').slice(0, 7);
+    say('已更新同步程式（新版 ' + ver + '），下一個時段開始使用；舊版備份為 sync.js.bak');
+    return 'updated';
+  } catch (e) {
+    try { fs.unlinkSync(file + '.new'); } catch (e2) { /* 沒有暫存檔就算了 */ }
+    say('檢查更新失敗，沿用目前版本：' + e.message);
+    return 'failed';
+  }
+}
+
+module.exports = { taipeiParts, buildPClass, buildPRecords, supabaseRpc, zenclassGet, DOW_CHARS, INCLUDES,
+  checkNewSource, selfUpdate, updateUrl, UPDATE_END_MARK, refetchPast };
+if (require.main === module) {
+  main().catch(e => log('X 同步程式錯誤：' + e.message))
+    .then(() => refetchPast())
+    .catch(e => log('X 補抓程式錯誤：' + e.message))
+    .then(() => selfUpdate())
+    .catch(() => { /* 更新失敗已記錄，不影響同步結果 */ });
+}
+// @@PUYI-NODE-SYNCER-END@@
+

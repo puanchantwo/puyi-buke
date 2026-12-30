@@ -8,7 +8,7 @@
 //
 // 前提（第一次用，或測試專案重建過，才需要重做）：
 //   1) 到測試專案的 SQL Editor 貼過 db/full_setup_all_in_one.sql（建表 + 建函式）
-//   2) 到測試專案的 SQL Editor 貼過 test/seed.sql（灌測試資料 + 建測試輔助 RPC）
+//   2) 到測試專案的 SQL Editor 貼過 test/seed.sql（建測試輔助 RPC；2026-12-22 起每次執行會自動呼叫 test_reseed 重建今天的資料）
 //   3) test/config.json 填的是測試專案的 URL/anon key（不是正式環境的）
 //
 // 以後要加新測試案例：抄下面 test(...) 的寫法，複製一段改內容即可，
@@ -41,7 +41,7 @@ function rpc(name, params) {
       method: 'POST',
       headers: {
         'apikey': SUPABASE_ANON_KEY,
-        'Authorization': 'Bearer ' + SUPABASE_ANON_KEY,
+        // 2026-12-07：新式金鑰（sb_publishable_／sb_secret_）不是 JWT，不可放 Authorization 標頭，只送 apikey
         'Content-Type': 'application/json',
         'Content-Length': body.length,
       },
@@ -105,8 +105,16 @@ function assertEqual(actual, expected, label) {
 
   let seed = null;
 
-  await test('連線 + 讀取種子資料（test_get_seed_ids）', async () => {
-    seed = await rpc('test_get_seed_ids', {});
+  await test('連線 + 重建今天的種子資料（test_reseed）', async () => {
+    // 2026-12-22：每次先把假資料重建成「今天」，不用再每天手動重貼 test/seed.sql
+    try {
+      seed = await rpc('test_reseed', {});
+    } catch (e) {
+      if (/test_reseed|PGRST202|404/.test(e.message)) {
+        throw new Error('測試專案還沒有 test_reseed，請到 puyi-buke-test 的 SQL Editor 貼一次 test/seed.sql（之後就不用再貼）');
+      }
+      throw e;
+    }
     if (!seed || !seed.staff_id) {
       throw new Error('找不到 test_staff，請先到測試專案 SQL Editor 貼過 test/seed.sql');
     }
@@ -332,6 +340,43 @@ function assertEqual(actual, expected, label) {
       assertEqual(withTransfer.members, without.members, 'members 內容');
       assertEqual([withTransfer.class_name, withTransfer.total_sessions], [without.class_name, without.total_sessions], '班名與總堂數');
       assertEqual(withTransfer.members.map(m => m.name).sort(), ['測試甲', '測試乙'].sort(), '本班名單');
+    });
+
+    // ── 2026-12-29 「以 CTIS 為準」開關（資料庫第 12 號）─────────────
+    const mirror = on => rpc('test_set_ctis_mirror', { p_on: on });
+    const absentMark = async mkId => (await state(mkId)).mark;
+    const ingestAbsentDay = mark => rpc('ingest_kiosk_attendance', {
+      p_unit_id: 'TESTUNIT', p_date: seed.absence_date,
+      p_class: { class_id: 'TEST-CLASS-01', class_name: '測試班', level: '中', day_night: '夜', day_of_week: '三', start_time: '19:00', end_time: '21:00' },
+      p_records: [{ member_id: '900000001', name: '測試甲', mark }],
+    });
+
+    await test('以 CTIS 為準：關閉時，人工確認的 M 不會被同步蓋掉', async () => {
+      await mirror(false);
+      const mk = await newMakeup();
+      await attend(mk);
+      await rpc('kiosk_makeup_complete', { p_staff_id: S(), p_makeup_id: mk });
+      await ingestAbsentDay('V');
+      assertEqual(await absentMark(mk), 'M', '關閉時的標記');
+      assertEqual((await rpc('get_sync_plan', {})).days, 14, '補抓天數');
+      await undo(await latestAttendanceId(mk));
+    });
+
+    await test('以 CTIS 為準：開啟時照官方改寫、整班空白不寫、不能再登記補課', async () => {
+      const mk = await newMakeup();
+      try {
+        await mirror(true);
+        assertEqual(await rpc('get_ctis_mode', {}), { mirror: true }, '開關');
+        await ingestAbsentDay('M');
+        assertEqual(await absentMark(mk), 'M', '跟著官方改成 M');
+        assertEqual((await ingestAbsentDay(null)).skipped, true, '整班空白要跳過');
+        assertEqual(await absentMark(mk), 'M', '跳過後標記不變');
+        assertEqual((await rpc('get_sync_plan', {})).days, 60, '重抓天數');
+        await expectError(newMakeup(), '以 CTIS 為準');
+        await ingestAbsentDay('O');
+      } finally {
+        await mirror(false);
+      }
     });
 
   }

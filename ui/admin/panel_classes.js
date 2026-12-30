@@ -1,4 +1,5 @@
 // 職責：班別設定面板——列出進行中/準備中班別、編輯、新增、結業封存、新班啟用
+// 刪除班別與「已結業班別」收合清單在 panel_classes_delete.js（window.ClassDelete）
 // 依賴：window.AdminData（admin.js）
 
 'use strict';
@@ -47,10 +48,10 @@
             <input class="buke-input f-total" type="number" min="1"
                    style="margin-top:4px;width:80px" value="${totalVal}">
           </label>
-          <label style="font-size:15px">上課時間
-            <input class="buke-input f-start" type="time"
-                   style="margin-top:4px" value="${v.start_time ? String(v.start_time).slice(0,5) : ''}">
-          </label>
+          <div style="font-size:15px">上課時間
+            <input class="buke-input f-start" type="time" data-easy-time
+                   value="${v.start_time ? String(v.start_time).slice(0,5) : ''}">
+          </div>
         </div>
         <div style="font-size:12px;color:var(--muted)">
           ⚠️ 星期／日夜請務必填寫：匯入資料時的「檔名跟目標班兜不起來」防呆會用到這兩個
@@ -83,6 +84,9 @@
       display.textContent = graduationText(input.value);
     });
   }
+
+  /** 上課時間只選了一部分（例如沒選上午／下午）→ 不可儲存，否則會默默變成沒填 */
+  function startTimeIncomplete(wrap) { return !!wrap.querySelector('.f-start')?.dataset.incomplete; }
 
   /** 讀取表單欄位 */
   function readForm(wrap) {
@@ -342,6 +346,7 @@
     const parsed = splitClassIdAnchor(anchorClassId);
     if (!parsed) throw new Error(`錨點代碼「${anchorClassId}」格式無法解析（需為英文前綴＋數字）`);
     const apiBase   = (typeof CONFIG !== 'undefined' && CONFIG.API_BASE) || 'https://zenclass.ctcm.org.tw';
+    const unitId    = (typeof CONFIG !== 'undefined' && CONFIG.UNIT_ID) || 'UNIT01071';
     const anchorNum = parseInt(parsed.digits, 10);
     const width     = parsed.digits.length;
 
@@ -359,7 +364,8 @@
       const candidateId = parsed.prefix + String(num).padStart(width, '0');
       try {
         const url = `${apiBase}/meditation/api/kiosk/class_attend_records`
-          + `?classDate=${dateStr}&classId=${candidateId}&includes=${encodeURIComponent('className')}`;
+          + `?classDate=${dateStr}&classId=${candidateId}&unitId=${encodeURIComponent(unitId)}`
+          + `&includes=${encodeURIComponent('className')}`;   // 帶本精舍 unitId：只會找到自己精舍的班
         const res  = await fetch(url);
         const json = await res.json();
         if (json.errCode === 200 && Array.isArray(json.items) && json.items.length > 0) {
@@ -584,10 +590,13 @@
           style="font-size:14px;background:var(--muted)">結業封存</button>` : ''}
         ${isReady ? `<button class="buke-btn btn-activate"
           style="font-size:14px">新班啟用</button>` : ''}
+        ${isReady ? `<button class="buke-btn buke-btn-ghost btn-delete-class"
+          style="font-size:14px;color:var(--danger-tx)">🗑 刪除班別</button>` : ''}
       </div>
       <div class="edit-area"></div>
       <div class="sessions-area" style="margin-top:10px"></div>
       <div class="bind-area" style="margin-top:10px"></div>
+      <div class="delete-area" style="margin-top:10px"></div>
       <div class="confirm-area" style="display:none;margin-top:10px;padding:10px;
            background:var(--surface);border-radius:var(--r-md);border:1px solid var(--line)">
         <p class="confirm-msg" style="font-size:15px;margin-bottom:10px"></p>
@@ -610,6 +619,7 @@
       editArea.innerHTML = classFormHtml(cls);
       bindGradHint(editArea);
       card.querySelector('.btn-save-class').addEventListener('click', async () => {
+        if (startTimeIncomplete(card)) { card.querySelector('.form-msg').innerHTML = '<span style="color:var(--danger-tx)">⚠ 上課時間還沒選完，請選好上午／下午、時、分</span>'; return; }
         const fields = readForm(card);
         if (!fields.class_name) { card.querySelector('.form-msg').textContent = '班名不可空白'; return; }
         if (!fields.day_of_week || !fields.day_night) {
@@ -668,6 +678,11 @@
       card.querySelector('.btn-confirm-no').onclick = () => { confirmArea.style.display = 'none'; };
     });
 
+    // 刪除班別（只有準備中顯示；已結業的在下方收合清單）
+    card.querySelector('.btn-delete-class')?.addEventListener('click', () => {
+      window.ClassDelete.renderDeleteForm(sb, card.querySelector('.delete-area'), cls, onRefresh);
+    });
+
     return card;
   }
 
@@ -698,6 +713,7 @@
 
       for (const cls of active) container.querySelector('#cls-active').appendChild(buildClassCard(sb, cls, refresh, classes));
       for (const cls of ready)  container.querySelector('#cls-ready').appendChild(buildClassCard(sb, cls, refresh, classes));
+      if (window.ClassDelete) container.appendChild(window.ClassDelete.buildClosedSection(sb, classes, refresh));
 
       // 新增班別
       container.querySelector('#btn-new-class').addEventListener('click', () => {
@@ -706,6 +722,7 @@
         formWrap.innerHTML = classFormHtml(null);
         bindGradHint(formWrap);
         formWrap.querySelector('.btn-save-class').addEventListener('click', async () => {
+          if (startTimeIncomplete(formWrap)) { formWrap.querySelector('.form-msg').innerHTML = '<span style="color:var(--danger-tx)">⚠ 上課時間還沒選完，請選好上午／下午、時、分</span>'; return; }
           const fields = readForm(formWrap);
           if (!fields.class_name) { formWrap.querySelector('.form-msg').textContent = '班名不可空白'; return; }
           if (!fields.day_of_week || !fields.day_night) {

@@ -1,5 +1,7 @@
-需要關懷名單：缺課未補達 3 堂以上即列入，已確定無法結業者另以紅字註明
+補課系統介紹簡報更新（18 頁）
 
-ui/leader/index.html 補載入 render_lists.js
+- 新增：同步與稽核比對、櫃台畫面、各精舍使用、不用櫃台登記的精舍
+- 系統畫面改用示範資料
+- 程式與資料庫沒有變動
 
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
